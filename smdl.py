@@ -5,6 +5,7 @@ import json
 import re
 import argparse
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from bs4 import BeautifulSoup
 from tqdm import tqdm
@@ -19,6 +20,8 @@ parser.add_argument("-o", "--output", default="output/",
                     help="output directory")
 parser.add_argument(
     "--albums", help="specific album names to download, split by $. Defaults to all. Wrap in single quotes to avoid shell variable substitutions. (e.g. --albums 'Title 1$Title 2$Title 3')")
+parser.add_argument("-w", "--workers", type=int, default=8,
+                    help="number of parallel downloads")
 
 args = parser.parse_args()
 
@@ -29,6 +32,14 @@ endpoint = "https://www.smugmug.com"
 SMSESS = args.session
 
 cookies = {"SMSESS": SMSESS}
+
+# One session shared by all workers, for connection reuse and keep-alive
+session = requests.Session()
+session.cookies.update(cookies)
+adapter = requests.adapters.HTTPAdapter(
+    pool_connections=args.workers, pool_maxsize=args.workers)
+session.mount("https://", adapter)
+session.mount("http://", adapter)
 
 if args.output[-1:] != "/" and args.output[-1:] != "\\":
     output_dir = args.output + "/"
@@ -44,7 +55,7 @@ def get_json(url):
     num_retries = 5
     for i in range(num_retries):
         try:
-            r = requests.get(endpoint + url, cookies=cookies)
+            r = session.get(endpoint + url)
             soup = BeautifulSoup(r.text, "html.parser")
             pres = soup.find_all("pre")
             return json.loads(pres[-1].text)
@@ -112,6 +123,84 @@ def format_label(s, width=24):
     return s[:width].ljust(width)
 
 
+# Images that could not be downloaded, reported once the run has finished
+failures = []
+
+
+def record_failure(image_path, message):
+    print("%s: %s" % (image_path, message))
+    failures.append((image_path, message))
+
+
+# Work out where each image in an album should be saved. Two different photos
+# in the same album can share a filename, so any name claimed more than once
+# gets the image key appended to every one of its claimants. Suffixing all of
+# them rather than all-but-one keeps the result independent of the order the
+# API returns images in, so a resumed run picks the same path every time.
+def image_paths(album_images, album_path):
+    claimants = {}
+    for image in album_images:
+        name = re.sub(r'[^\w\-_\. ]', '_', image["FileName"])
+        claimants.setdefault(name, []).append(image)
+
+    paths = {}
+    for name, images_for_name in claimants.items():
+        for image in images_for_name:
+            if len(images_for_name) > 1:
+                stem, ext = os.path.splitext(name)
+                name_for_image = "%s-%s%s" % (stem, image["ImageKey"], ext)
+            else:
+                name_for_image = name
+            paths[image["ImageKey"]] = album_path + "/" + name_for_image
+    return paths
+
+
+# Download a single image or video to image_path
+def download_one(image, image_path):
+    timestamp = media_timestamp(image)
+
+    # Skip if image has already been saved, but correct its timestamp
+    if os.path.isfile(image_path):
+        set_file_time(image_path, timestamp)
+        return
+
+    # Grab video URI if the file is video, otherwise, the standard image URI
+    largest_media = "LargestVideo" if "LargestVideo" in image["Uris"] else "ImageDownload" if "ImageDownload" in image["Uris"] else "LargestImage"
+    if largest_media in image["Uris"]:
+        image_req = get_json(image["Uris"][largest_media]["Uri"])
+        if image_req is None:
+            record_failure(image_path, "Could not retrieve image for %s" %
+                           image["Uris"][largest_media]["Uri"])
+            return
+        download_url = image_req["Response"][largest_media]["Url"]
+    else:
+        # grab archive link if there's no LargestImage URI
+        download_url = image["ArchivedUri"]
+
+    # Write to a temporary file first, so an interrupted download does not
+    # leave a truncated file that later runs would consider complete. The image
+    # key keeps the temporary name unique to this image.
+    partial_path = "%s.%s.part" % (image_path, image["ImageKey"])
+    try:
+        r = session.get(download_url)
+        with open(partial_path, 'wb') as f:
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                f.write(chunk)
+        os.replace(partial_path, image_path)
+        set_file_time(image_path, timestamp)
+    except requests.exceptions.RequestException as ex:
+        record_failure(image_path, "Could not fetch: " + str(ex))
+    except UnicodeEncodeError as ex:
+        record_failure(image_path, "Unicode Error: " + str(ex))
+    except urllib.error.HTTPError as ex:
+        record_failure(image_path, "HTTP Error: " + str(ex))
+    except Exception as ex:
+        record_failure(image_path, "%s: %s" % (type(ex).__name__, ex))
+    finally:
+        if os.path.isfile(partial_path):
+            os.remove(partial_path)
+
+
 bar_format = '{l_bar}{bar:-2}| {n_fmt:>3}/{total_fmt:<3}'
 
 # Loop through each album
@@ -139,47 +228,29 @@ for album in tqdm(albums["Response"]["AlbumList"], position=0, leave=True, bar_f
             if next_images is None:
                 print("ERROR: Could not retrieve images page for album %s (%s)" %
                       (album["Name"], album["Uri"]))
-                continue
+                break
             images["Response"]["AlbumImage"].extend(
                 next_images["Response"]["AlbumImage"])
 
-        # Loop through each image in the album
-        for image in tqdm(images["Response"]["AlbumImage"], position=1, leave=True, bar_format=bar_format,
-                          desc=f"{attr('bold')}{format_label(album['Name'])}{attr('reset')}"):
-            image_path = album_path + "/" + \
-                re.sub(r'[^\w\-_\. ]', '_', image["FileName"])
-
-            timestamp = media_timestamp(image)
-
-            # Skip if image has already been saved, but correct its timestamp
-            if os.path.isfile(image_path):
-                set_file_time(image_path, timestamp)
-                continue
-
-            # Grab video URI if the file is video, otherwise, the standard image URI
-            largest_media = "LargestVideo" if "LargestVideo" in image["Uris"] else "ImageDownload" if "ImageDownload" in image["Uris"] else "LargestImage"
-            if largest_media in image["Uris"]:
-                image_req = get_json(image["Uris"][largest_media]["Uri"])
-                if image_req is None:
-                    print("ERROR: Could not retrieve image for %s" %
-                          image["Uris"][largest_media]["Uri"])
-                    continue
-                download_url = image_req["Response"][largest_media]["Url"]
-            else:
-                # grab archive link if there's no LargestImage URI
-                download_url = image["ArchivedUri"]
-
-            try:
-                r = requests.get(download_url, cookies=cookies)
-                with open(image_path, 'wb') as f:
-                    for chunk in r.iter_content(chunk_size=128):
-                        f.write(chunk)
-                set_file_time(image_path, timestamp)
-            except requests.exceptions.RequestException as ex:
-                print("Could not fetch: " + str(ex))
-            except UnicodeEncodeError as ex:
-                print("Unicode Error: " + str(ex))
-            except urllib.error.HTTPError as ex:
-                print("HTTP Error: " + str(ex))
+        # Download the images in the album in parallel
+        album_images = images["Response"]["AlbumImage"]
+        paths = image_paths(album_images, album_path)
+        with ThreadPoolExecutor(max_workers=args.workers) as executor:
+            futures = [executor.submit(download_one, image, paths[image["ImageKey"]])
+                       for image in album_images]
+            for future in tqdm(as_completed(futures), total=len(futures), position=1, leave=True,
+                               bar_format=bar_format,
+                               desc=f"{attr('bold')}{format_label(album['Name'])}{attr('reset')}"):
+                # Never let one image bring down the whole run
+                try:
+                    future.result()
+                except Exception as ex:
+                    record_failure(album["Name"], "%s: %s" %
+                                   (type(ex).__name__, ex))
 
 print("Completed.")
+
+if failures:
+    print("\n%d file(s) could not be downloaded:" % len(failures))
+    for image_path, message in failures:
+        print("  %s: %s" % (image_path, message))
